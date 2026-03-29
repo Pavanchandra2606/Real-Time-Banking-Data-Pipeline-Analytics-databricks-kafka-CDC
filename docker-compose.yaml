@@ -1,0 +1,310 @@
+services:
+ ############################################
+  # Postgres database
+  ############################################
+  postgres:
+    image: postgres:18
+    container_name: postgres_bank_setup # name of the container 
+    restart: always # always restart the container 
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres #postgres user name 
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD} #login password
+      POSTGRES_DB: banking_database # database in the postgres
+    volumes:
+      - postgres_bank_setup:/var/lib/postgresql/18/data
+      # enabling the logical replication
+    command: >
+      postgres
+        -c wal_level=logical 
+        -c max_replication_slots=4
+        -c max_wal_senders=4
+   ############################################
+  # Postgres UI
+  ############################################
+  pgadmin:
+    image: dpage/pgadmin4:9.8
+    container_name: pgadmin_bank_setup # name of the container
+    restart: always # always restart the container
+    ports:
+      - "5050:80" #port number to bind to postgres UI 
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL} # postgres UI login user name 
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD} # password for postgres UI
+    volumes:
+      - pgadmin_bank_setup:/var/lib/pgadmin
+    depends_on:
+      - postgres
+ ############################################
+  # Kafka
+  ############################################
+  kafka:
+    container_name: kafka_banking # name of the container
+    image: apache/kafka:latest
+    ports:
+      - "9092:9092" # internal port (communicate with other containers)
+      - "9094:9094" # external port(communicate with local machine)
+
+    environment:
+
+      KAFKA_NODE_ID: 1 # unique ID of kafka broker
+      KAFKA_CLUSTER_ID: 'banking_transactions_tracker_cluster_1' # unique ID of kafka cluster
+      KAFKA_PROCESS_ROLES: 'broker,controller' # runs kafka in KRaft mode(no zookeeper)
+
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:9093' #defining the controller node
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+
+      KAFKA_LISTENERS: > # defining the internal, external, controller port 
+        PLAINTEXT://0.0.0.0:9092,
+        EXTERNAL://0.0.0.0:9094,
+        CONTROLLER://0.0.0.0:9093
+
+      KAFKA_ADVERTISED_LISTENERS: > # addresses client 
+        PLAINTEXT://kafka:9092,
+        EXTERNAL://localhost:9094
+
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: > # maps listener names to protocols
+        CONTROLLER:PLAINTEXT,
+        PLAINTEXT:PLAINTEXT,
+        EXTERNAL:PLAINTEXT
+
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_NUM_PARTITIONS: 6
+
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+############################################
+  # schema registry
+  ############################################
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.1
+    container_name: schema_registry_banking # name of the container
+    depends_on:
+      - kafka
+    ports:
+      - "9081:8081" #maps port 8081 inside the container and 9081 on local machine
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+  ############################################
+  # Kafka UI
+  ############################################
+  kafka-ui:
+    container_name: kafka_ui_banking # name of the container
+    image: ghcr.io/kafbat/kafka-ui:latest
+    ports:
+      - "9070:8080" #ports to map innternal and external 
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092 # kafka broker address
+      DYNAMIC_CONFIG_ENABLED: 'true'
+    restart: unless-stopped
+
+  
+   ############################################
+  # Kafka connect
+  ############################################
+  
+    ############################################
+  # Kafka Connect Worker 1
+  ############################################
+  kafka-connect-1:
+    image: confluentinc/cp-kafka-connect:7.6.1
+    hostname: kafka-connect-1
+
+    depends_on:
+      - kafka
+      - schema-registry
+
+    ports:
+      - "9083:8083"
+
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:9092 # kafka broker address
+      CONNECT_REST_PORT: 8083 # port of kafka connect
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect-1 # consumers group ID
+
+      CONNECT_GROUP_ID: kafka-connect-group
+
+      CONNECT_CONFIG_STORAGE_TOPIC: connect_configs
+      CONNECT_OFFSET_STORAGE_TOPIC: connect_offsets
+      CONNECT_STATUS_STORAGE_TOPIC: connect_status
+
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter #key converter
+
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter #value converter
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081 #connects to schema registry
+
+      CONNECT_INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # AWS credentials 
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION}
+    ###
+      # installing s3 connector and debezium postgres connector 
+    ###
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -d "/usr/share/confluent-hub-components/confluentinc-kafka-connect-s3" ]; then
+          confluent-hub install --no-prompt confluentinc/kafka-connect-s3:10.5.0
+        fi
+
+        if [ ! -d "/usr/share/java/debezium" ]; then
+          mkdir -p /usr/share/java/debezium
+          curl -L https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/2.5.0.Final/debezium-connector-postgres-2.5.0.Final-plugin.tar.gz -o debezium.tar.gz
+          tar -xzf debezium.tar.gz -C /usr/share/java/debezium --strip-components=1
+        fi
+
+        /etc/confluent/docker/run
+
+
+  ############################################
+  # Kafka Connect Worker 2
+  ############################################
+  kafka-connect-2:
+    image: confluentinc/cp-kafka-connect:7.6.1
+    hostname: kafka-connect-2
+
+    depends_on:
+      - kafka
+      - schema-registry
+
+    ports:
+      - "9084:8083"
+
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:9092  # kafka broker address
+      CONNECT_REST_PORT: 8083 # port of kafka connect
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect-2 # consumers group ID
+
+      CONNECT_GROUP_ID: kafka-connect-group
+
+      CONNECT_CONFIG_STORAGE_TOPIC: connect_configs
+      CONNECT_OFFSET_STORAGE_TOPIC: connect_offsets
+      CONNECT_STATUS_STORAGE_TOPIC: connect_status
+
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter #key converter
+
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter #value converter 
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081 #connects to schema registry
+
+      CONNECT_INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # AWS credentials 
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION}
+    ###
+      # installing s3 connector and debezium postgres connector 
+    ###
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -d "/usr/share/confluent-hub-components/confluentinc-kafka-connect-s3" ]; then
+          confluent-hub install --no-prompt confluentinc/kafka-connect-s3:10.5.0
+        fi
+
+        if [ ! -d "/usr/share/java/debezium" ]; then
+          mkdir -p /usr/share/java/debezium
+          curl -L https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/2.5.0.Final/debezium-connector-postgres-2.5.0.Final-plugin.tar.gz -o debezium.tar.gz
+          tar -xzf debezium.tar.gz -C /usr/share/java/debezium --strip-components=1
+        fi
+
+        /etc/confluent/docker/run
+
+
+  ############################################
+  # Kafka Connect Worker 3
+  ############################################
+  kafka-connect-3:
+    image: confluentinc/cp-kafka-connect:7.6.1
+    hostname: kafka-connect-3
+
+    depends_on:
+      - kafka
+      - schema-registry
+
+    ports:
+      - "9085:8083"
+
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:9092 # kafka broker address
+      CONNECT_REST_PORT: 8083 # port of kafka connect
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect-3
+
+      CONNECT_GROUP_ID: kafka-connect-group # consumers group ID
+
+      CONNECT_CONFIG_STORAGE_TOPIC: connect_configs
+      CONNECT_OFFSET_STORAGE_TOPIC: connect_offsets
+      CONNECT_STATUS_STORAGE_TOPIC: connect_status
+
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter #key converter
+
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter #value converter 
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081 #connects to schema registry
+
+      CONNECT_INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # AWS credentials 
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION}
+      ###
+      # installing s3 connector and debezium postgres connector 
+      ###
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -d "/usr/share/confluent-hub-components/confluentinc-kafka-connect-s3" ]; then
+          confluent-hub install --no-prompt confluentinc/kafka-connect-s3:10.5.0
+        fi
+
+        if [ ! -d "/usr/share/java/debezium" ]; then
+          mkdir -p /usr/share/java/debezium
+          curl -L https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/2.5.0.Final/debezium-connector-postgres-2.5.0.Final-plugin.tar.gz -o debezium.tar.gz
+          tar -xzf debezium.tar.gz -C /usr/share/java/debezium --strip-components=1
+        fi
+
+        /etc/confluent/docker/run
+ 
+
+
+volumes:
+  postgres_bank_setup:
+  pgadmin_bank_setup:
+  kafka_data:
+
